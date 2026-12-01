@@ -1,4 +1,17 @@
+#include "platform_defines.h"
+#include <exception>
+#include <filesystem>
 #include <iostream>
+#include <memory>
+#include <boost/asio/executor_work_guard.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/filesystem/path.hpp>
+#include <boost/process/v2/process.hpp>
+#include <boost/process/v2/start_dir.hpp>
+#include <boost/process/v2/stdio.hpp>
+#if defined(PLATFORM_WINDOWS)
+  #include <boost/process/v2/windows/creation_flags.hpp>
+#endif
 #include <boost/property_tree/ini_parser.hpp>
 #include <GLFW/glfw3.h>
 #include <imgui/imgui.h>
@@ -14,7 +27,7 @@
 #include "get_game_download_url.h"
 #include "get_game_executable_path.h"
 
-void draw_window(launcher_state &state, resource_loader &loader) {
+void draw_window(launcher_state &state, resource_loader &loader, boost::asio::io_context &process_context) {
   ImGuiViewport const &viewport{*ImGui::GetMainViewport()};
   ImGui::SetNextWindowPos(viewport.Pos);
   ImGui::SetNextWindowSize(viewport.Size);
@@ -192,7 +205,28 @@ void draw_window(launcher_state &state, resource_loader &loader) {
             auto executable_path{state.config.get<std::filesystem::path>("default_data_dir") / selected_game_version / get_game_executable_path(game["versions"][selected_game_version])};
             // TODO: read game destinations specified manually in the config and override the default here
             std::cout << "Running " << executable_path << std::endl;
-            // TODO
+            try {
+              boost::filesystem::path const absolute_path{std::filesystem::absolute(executable_path).native()};
+              boost::process::v2::process process{
+                process_context,
+                absolute_path,
+                {},
+                boost::process::v2::process_start_dir{absolute_path.parent_path()},
+                #if defined(PLATFORM_WINDOWS)
+                  boost::process::v2::windows::process_creation_flags<DETACHED_PROCESS>{},
+                #endif
+                boost::process::v2::process_stdio{nullptr, nullptr, nullptr}
+              };
+              struct detached_process {
+                boost::process::v2::process_handle handle;
+                boost::process::v2::native_exit_code_type exit_code;
+              };
+              auto detached{std::make_shared<detached_process>(process.detach(), process.native_exit_code())};
+              // Keep the unmanaged handle and wait status alive until the child has been reaped.
+              detached->handle.async_wait(detached->exit_code, [detached](boost::system::error_code const){});
+            } catch(std::exception const &error) {
+              std::cerr << "Failed to run " << executable_path << ": " << error.what() << std::endl;
+            }
           }
           ImGui::SetItemTooltip("Run the game at ");
           // TODO: binary path here
@@ -261,11 +295,14 @@ auto main()->int {
   std::cout << state.game_list->operator[]("games").size() << " games in current list at " << state.game_list_file << std::endl;
 
   resource_loader loader{state};
+  boost::asio::io_context process_context;
+  auto process_work{boost::asio::make_work_guard(process_context)};
 
   init_graphics("Lost Engines");
 
   GLFWwindow *window{glfwGetCurrentContext()};
   while(!glfwWindowShouldClose(window)) {
+    process_context.poll();
     glfwPollEvents();
 
     if(glfwGetWindowAttrib(window, GLFW_ICONIFIED) != 0) {                      // no window rendering while minimised
@@ -277,7 +314,7 @@ auto main()->int {
     ImGui_ImplGlfw_NewFrame();
     ImGui::NewFrame();
 
-    draw_window(state, loader);
+    draw_window(state, loader, process_context);
 
     ImGui::Render();
     vec2i display_size;
